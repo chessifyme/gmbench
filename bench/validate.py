@@ -31,7 +31,7 @@ from bench.models import (
 from bench.naming import assert_underscore_name
 from bench.paths import DATA_PUBLIC
 from bench.questions import move_label
-from bench.reference import Reference, label_problems, read_reference, reference_path
+from bench.reference import PIECE_CP, Reference, label_problems, read_reference, reference_path
 from bench.source_provenance import PROVENANCE_FILE, ProvenanceError, provenance_problems, read_provenance, required_here
 
 Severity = Literal["error", "warning"]
@@ -444,6 +444,7 @@ def move_judgement_quota_problems(*, tasks: dict[str, Task], sheets: dict[str, S
 
 
 MOOT_DECIDED_CP = 300  # the moot-position rule (docs/methodology.md, Selection): won at +300 cp or mate for the side to move, lost at -300 or mated
+MOOT_PIECE_DROP_CP = PIECE_CP["knight"]  # a judged move that drops this much against the best line (a full piece) is never moot
 
 
 def _outcome_class(*, cp_mover: int) -> str:
@@ -459,25 +460,57 @@ def _cp_after_move(*, task: Task, analysis: PositionAnalysis) -> int:
     return (-1000 if board.turn == chess.WHITE else 1000) if board.is_checkmate() else 0
 
 
+def _mated(*, line: Line, sign: int) -> bool:
+    """Whether the line ends in a forced mate of the side to move (`sign` 1 for White, -1 for Black; Line.mate is White's)."""
+    return line.mate is not None and sign * line.mate < 0
+
+
+def _judged_move_decides(*, task: Task, reference: Reference, sign: int) -> bool:
+    """Whether a judged move that is not the engine's first move drops a full piece against the best line (MOOT_PIECE_DROP_CP) or
+    walks into a forced mate the best line does not have: such a move is never moot."""
+    if reference.position is None or reference.after_move is None:
+        return False
+    best = reference.position.lines[0]
+    drop = sign * best.cp_white - sign * _cp_after_move(task=task, analysis=reference.after_move)
+    walks_into_mate = bool(reference.after_move.lines) and _mated(line=reference.after_move.lines[0], sign=sign) and not _mated(line=best, sign=sign)
+    return drop >= MOOT_PIECE_DROP_CP or walks_into_mate
+
+
+def _compared(*, task: Task, reference: Reference) -> tuple[int, str] | None:
+    """White's score of the choice the best line is compared with, and how the reason names it: for move_judgement the position
+    after the judged move, or the engine's second move when the judged move is the engine's first; for move_choice the engine's
+    second move. None when the reference lacks it."""
+    lines = reference.position.lines if reference.position is not None else []
+    second = (lines[1].cp_white, f"the engine's second move {lines[1].move_san}") if len(lines) > 1 else None
+    if task.family != "move_judgement":
+        return second
+    if task.move is None or reference.after_move is None:
+        return None
+    if lines[0].move_san == task.move:
+        return second
+    return _cp_after_move(task=task, analysis=reference.after_move), f"the position after {task.move}"
+
+
 def moot_reason(*, task: Task, reference: Reference) -> str | None:
-    """Why a position task is moot, or None. Outcome classes are from the side to move's view (MOOT_DECIDED_CP). A move_judgement
-    task is moot when the best line and the position after the judged move are both won or both lost; any other position task when
-    the engine's first and second moves are. A reference line's cp_white already stands at +-1000 for a mate."""
-    if task.family == "game_review" or reference.position is None or not reference.position.lines:
+    """Why a position task is moot, or None. Outcome classes are from the side to move's view (MOOT_DECIDED_CP); a reference
+    line's cp_white already stands at +-1000 for a mate. A move_choice task is moot when the engine's first and second moves are
+    both won or both lost. A move_judgement task is moot when the best line and the position after the judged move are (or, when
+    the judged move is the best move, the best line and the engine's second move), unless the judged move, not being the best
+    move, drops a full piece against the best line (MOOT_PIECE_DROP_CP) or walks into a forced mate (a mate in its line, not a
+    clamped score). An assessment_plan task is never moot: a plan question has no single move whose result is decided."""
+    if task.family in ("game_review", "assessment_plan") or reference.position is None or not reference.position.lines:
+        return None
+    compared = _compared(task=task, reference=reference)
+    if compared is None:
         return None
     sign = 1 if task.side_to_move == "white" else -1
-    best = _outcome_class(cp_mover=sign * reference.position.lines[0].cp_white)
-    if task.family == "move_judgement":
-        if task.move is None or reference.after_move is None:
-            return None
-        other, what = _outcome_class(cp_mover=sign * _cp_after_move(task=task, analysis=reference.after_move)), f"the position after {task.move}"
-    else:
-        if len(reference.position.lines) < 2:
-            return None
-        other, what = _outcome_class(cp_mover=sign * reference.position.lines[1].cp_white), f"the engine's second move {reference.position.lines[1].move_san}"
+    judged_is_best = task.family == "move_judgement" and reference.position.lines[0].move_san == task.move
+    if task.family == "move_judgement" and not judged_is_best and _judged_move_decides(task=task, reference=reference, sign=sign):
+        return None
+    best, other = _outcome_class(cp_mover=sign * reference.position.lines[0].cp_white), _outcome_class(cp_mover=sign * compared[0])
     if best != other or best == "open":
         return None
-    return f"moot position: the best line and {what} are both {best} for the side to move ({MOOT_DECIDED_CP} cp or more), so the task decides nothing"
+    return f"moot position: the best line and {compared[1]} are both {best} for the side to move ({MOOT_DECIDED_CP} cp or more), so the task decides nothing"
 
 
 def moot_problems(*, tasks: dict[str, Task], reference_dir: Path) -> list[Problem]:

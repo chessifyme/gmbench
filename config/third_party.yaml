@@ -5,7 +5,7 @@
 #   acme_coach:
 #     label: Acme Coach 2
 #     provider: Acme
-#     declared_family: undisclosed      # required: anthropic, openai, google, xai, cursor or undisclosed; never guessed from model_id
+#     declared_family: undisclosed      # required: anthropic, openai, google, xai, cursor, deepseek, qwen, zai or undisclosed; never guessed from model_id
 #     model_id: acme/coach-2-large      # sent as-is
 #     url: https://api.acme.example/v1/chat/completions   # the full endpoint, posted to as given; https, or http for a server on localhost
 #     auth: bearer                      # bearer (key from .env) or none (a local server)

@@ -42,7 +42,9 @@ class TaskScore(BaseModel):
     coverage_judge_only: float | None = None
 
 
-CreditReason = Literal["jury", "stated_number", "near_best_move", "guard_failed", "contradicted", "uncertain", "absent", "stated_verdict", "other_verdict"]
+CreditReason = Literal["jury", "stated_number", "near_best_move", "guard_failed", "contradicted", "uncertain", "absent", "stated_verdict", "near_verdict", "other_verdict"]
+
+VerdictCreditTable = dict[Verdict, dict[Verdict, float]]
 
 
 class ClaimOutcome(BaseModel):
@@ -50,7 +52,9 @@ class ClaimOutcome(BaseModel):
     and whether it earned its weight. Judge-only coverage counts the jury's present alone; coverage also needs the guard. The
     verdict claim of a move_judgement key (`verdict_claim`) has no jury decision: code decides it from the stated verdict. A claim
     of an idea group (`same_idea_as`, several weighted claims saying one idea) names the group by its first claim in `idea`;
-    coverage counts the group once (`idea_outcome`), so `credited` is the claim's own result, not what it added to coverage."""
+    coverage counts the group once (`idea_outcome`), so `credited` is the claim's own result, not what it added to coverage. A claim
+    that earns part of its weight (a verdict near the key's, `verdict_claim_credit`) is credited with `earned` below its weight;
+    `earned` is None when a credited claim earns its whole weight."""
 
     model_config = ConfigDict(extra="forbid")
     claim_id: str
@@ -60,6 +64,12 @@ class ClaimOutcome(BaseModel):
     credited: bool
     reason: CreditReason
     idea: str | None = None
+    earned: float | None = None
+
+    def earned_weight(self) -> float:
+        if not self.credited:
+            return 0.0
+        return float(self.weight) if self.earned is None else self.earned
 
 
 @dataclass(frozen=True)
@@ -71,14 +81,14 @@ class IdeaOutcome:
 
     claim_ids: tuple[str, ...]
     weight: int
-    earned: int
+    earned: float
     contradicted: bool
     uncertain: bool
     judged: int
 
 
 def idea_outcome(*, members: list[ClaimOutcome]) -> IdeaOutcome:
-    earned = max((o.weight for o in members if o.credited), default=0)
+    earned = max((o.earned_weight() for o in members if o.credited), default=0.0)
     contradicted = earned == 0 and any(o.reason == "contradicted" for o in members)
     uncertain = earned == 0 and not contradicted and any(o.reason == "uncertain" for o in members)
     judged = max((o.weight for o in members if o.jury == "present"), default=0)
@@ -161,12 +171,14 @@ def _weight(*, claim: ReferenceClaim) -> int:
 
 
 def _reason(*, index: int, decision: Decision, guard: bool | None, granted: set[int] | frozenset[int], stated: set[int] | frozenset[int]) -> CreditReason:
+    """A near-best move grant beats the jury's contradicted: an answer naming as best a move within the tolerance of the engine's
+    best has not contradicted a key that prefers another move. A stated-number grant does not: contradicted still wins there."""
+    if index in granted and index not in stated:
+        return "near_best_move"
     if decision == "contradicted":
         return "contradicted"
     if index in stated:
         return "stated_number"
-    if index in granted:
-        return "near_best_move"
     if decision == "uncertain":
         return "uncertain"
     if decision == "absent":
@@ -174,7 +186,7 @@ def _reason(*, index: int, decision: Decision, guard: bool | None, granted: set[
     return "guard_failed" if guard is False else "jury"
 
 
-def saturated(*, earned: int, total: int, saturation: float) -> float:
+def saturated(*, earned: float, total: float, saturation: float) -> float:
     """The earned share of the key weight, full once it reaches `saturation` of the total, so a big key does not reward an
     exhaustive answer. A saturation of 1 is the plain share."""
     if not 0.0 < saturation <= 1.0:
@@ -192,11 +204,12 @@ NOT_THE_VERDICT = re.compile(r"\bnot\b|n't\b|\bno\b|\bsecond\b|\bthird\b", re.IG
 @dataclass(frozen=True)
 class VerdictClaim:
     """The sheet's verdict as one expert point of a move_judgement task ("10...Nxe5 is a blunder"), decided by code: it earns
-    its weight when the answer's stated verdict is the sheet's, mistake and blunder counting as one label."""
+    `earned` of its weight by how far the answer's stated verdict is from the sheet's (`verdict_claim_credit`), all of it for the
+    same verdict, mistake and blunder counting as one label."""
 
     text: str
     weight: int
-    earned: bool
+    earned: float
 
 
 def states_the_verdict(*, claim: ReferenceClaim, task: Task, verdict: Verdict) -> bool:
@@ -210,9 +223,17 @@ def states_the_verdict(*, claim: ReferenceClaim, task: Task, verdict: Verdict) -
     return found is not None and NOT_THE_VERDICT.search(found.group(0)) is None
 
 
-def verdict_claim(*, task: Task, sheet: Sheet, stated: VerdictLabel | None) -> VerdictClaim | None:
+def verdict_points(*, sheet_verdict: Verdict, stated: VerdictLabel | None, table: VerdictCreditTable) -> float:
+    """What the stated verdict earns against the sheet's, in points out of the verdict claim's weight 3; no verdict earns 0."""
+    if stated is None or stated == "none_stated":
+        return 0.0
+    return table[sheet_verdict][stated]
+
+
+def verdict_claim(*, task: Task, sheet: Sheet, stated: VerdictLabel | None, table: VerdictCreditTable) -> VerdictClaim | None:
     """The verdict claim a move_judgement key gains, or None for other families and for a key that already holds a claim stating
-    the verdict (`states_the_verdict`), which then stands for it at its own weight, so the verdict never counts twice."""
+    the verdict (`states_the_verdict`), which then stands for it at its own weight (`stated_verdict_points`), so the verdict never
+    counts twice."""
     if task.family != "move_judgement":
         return None
     if sheet.verdict is None or task.move is None or task.fen is None:
@@ -221,8 +242,24 @@ def verdict_claim(*, task: Task, sheet: Sheet, stated: VerdictLabel | None) -> V
     text = f"{move_label(ply_before=plies_before(board=chess.Board(task.fen)), san=task.move)} is {VERDICT_WORDS[verdict]}"
     if any(normalised_text(text=c.text) == normalised_text(text=text) or states_the_verdict(claim=c, task=task, verdict=verdict) for c in sheet.expert_points):
         return None
-    earned = stated is not None and stated != "none_stated" and credited_label(label=stated) == credited_label(label=verdict)
+    earned = VERDICT_CLAIM_WEIGHT * verdict_points(sheet_verdict=verdict, stated=stated, table=table) / 3
     return VerdictClaim(text=text, weight=VERDICT_CLAIM_WEIGHT, earned=earned)
+
+
+def stated_verdict_points(*, task: Task, sheet: Sheet, stated: VerdictLabel | None, table: VerdictCreditTable) -> dict[int, float]:
+    """The share of its weight a near stated verdict earns (table value over 3) for the one expert point that stands for the
+    verdict: the heaviest point that states it (`states_the_verdict`), the first on a tie. Coverage uses the share only when the
+    key match finds that point contradicted, the answer having given another verdict: a point absent or uncertain stays with the
+    key match, so code never credits the reasons a longer point gives, and the verdict never counts twice. An exact verdict needs
+    no share (the key match finds it present) and none is given; a verdict the other way has share 0."""
+    if task.family != "move_judgement" or sheet.verdict is None:
+        return {}
+    share = verdict_points(sheet_verdict=sheet.verdict, stated=stated, table=table) / 3
+    stating = [index for index, claim in enumerate(sheet.expert_points) if states_the_verdict(claim=claim, task=task, verdict=sheet.verdict)]
+    if not stating or not 0 < share < 1:
+        return {}
+    heaviest = max(stating, key=lambda index: (_weight(claim=sheet.expert_points[index]), -index))
+    return {heaviest: share}
 
 
 def coverage(
@@ -234,12 +271,15 @@ def coverage(
     granted: set[int] | frozenset[int] = frozenset(),
     stated: set[int] | frozenset[int] = frozenset(),
     key_verdict: VerdictClaim | None = None,
+    verdict_shares: dict[int, float] | None = None,
 ) -> CoverageResult:
     """Coverage over the expert points: its ideas (`idea_groups`), each counted once (`idea_outcome`), saturating at `saturation` of
     the key weight (`saturated`). A guarded claim (`guarded`) earns its weight only when the jury finds it present and the guard
-    passes, or when a stated number or a near-best move grants it and the jury did not find it contradicted; the rest earn on the
-    jury alone. A move_judgement key also holds its verdict claim (`verdict_claim`), last, decided by code, an idea of its own;
-    judge-only coverage leaves it out, as the jury never sees it."""
+    passes, when a near-best move grants it (even if the jury found it contradicted), or when a stated number grants it and the
+    jury did not find it contradicted; the rest earn on the jury alone. A move_judgement key also holds its verdict claim
+    (`verdict_claim`), last, decided by code, an idea of its own, earning part of its weight for a near verdict; the expert point
+    that stands for the verdict, found contradicted, earns its share of `verdict_shares` (`stated_verdict_points`). Judge-only
+    coverage leaves the verdict claim out, as the jury never sees it."""
     key = sheet.expert_points
     if len(verdicts) != len(key):
         raise ValueError(f"{len(verdicts)} verdicts for {len(key)} answer-key claims")
@@ -253,10 +293,17 @@ def coverage(
         guard = guards[index] if has_guard else None
         reason = _reason(index=index, decision=verdict.decision, guard=guard, granted=granted, stated=stated)
         credited = reason in ("jury", "stated_number", "near_best_move")
-        outcomes.append(ClaimOutcome(claim_id=claim.claim_id, weight=_weight(claim=claim), jury=verdict.decision, guard=guard, credited=credited, reason=reason, idea=idea_of.get(claim.claim_id)))
+        weight = _weight(claim=claim)
+        earned: float | None = None
+        share = (verdict_shares or {}).get(index, 0.0)
+        if reason == "contradicted" and 0 < share < 1:
+            credited, reason, earned = True, "near_verdict", weight * share
+        outcomes.append(ClaimOutcome(claim_id=claim.claim_id, weight=weight, jury=verdict.decision, guard=guard, credited=credited, reason=reason, idea=idea_of.get(claim.claim_id), earned=earned))
     judged = _ideas(outcomes=outcomes)
     if key_verdict is not None:
-        outcomes.append(ClaimOutcome(claim_id=VERDICT_CLAIM_ID, weight=key_verdict.weight, jury=None, guard=None, credited=key_verdict.earned, reason="stated_verdict" if key_verdict.earned else "other_verdict"))
+        full = key_verdict.earned >= key_verdict.weight
+        verdict_reason: CreditReason = "stated_verdict" if full else "near_verdict" if key_verdict.earned > 0 else "other_verdict"
+        outcomes.append(ClaimOutcome(claim_id=VERDICT_CLAIM_ID, weight=key_verdict.weight, jury=None, guard=None, credited=key_verdict.earned > 0, reason=verdict_reason, earned=None if full or key_verdict.earned == 0 else key_verdict.earned))
     ideas = _ideas(outcomes=outcomes)
 
     def indices(*reasons: CreditReason) -> list[int]:
@@ -286,11 +333,9 @@ def idea_groups_of(*, outcomes: list[ClaimOutcome]) -> list[IdeaOutcome]:
     return [idea for idea in _ideas(outcomes=outcomes) if len(idea.claim_ids) > 1]
 
 
-def verdict_credit(*, sheet_verdict: Verdict, stated: VerdictLabel) -> float:
-    if stated == "none_stated":
-        return 0.0
-    distance = abs(VERDICT_ORDER.index(credited_label(label=sheet_verdict)) - VERDICT_ORDER.index(credited_label(label=stated)))
-    return 1.0 if distance == 0 else 0.5 if distance == 1 else 0.0
+def verdict_credit(*, sheet_verdict: Verdict, stated: VerdictLabel, table: VerdictCreditTable) -> float:
+    """The measured verdict credit V: the verdict claim's table value over 3 (1 for the same verdict, 0 for none)."""
+    return round(verdict_points(sheet_verdict=sheet_verdict, stated=stated, table=table) / 3, 4)
 
 
 def _label_credit(*, expected: str, found: str) -> float:

@@ -43,7 +43,7 @@ body:
     id: family
     attributes:
       label: Declared model family
-      options: [anthropic, openai, google, xai, cursor, undisclosed, none (no language model, spreadsheet only)]
+      options: [anthropic, openai, google, xai, cursor, deepseek, qwen, zai, undisclosed, none (no language model, spreadsheet only)]
     validations:
       required: true
   - type: checkboxes
