@@ -12,7 +12,7 @@ from bench.grading.grade import GradeRecord, guard_claims, guard_passes, illegal
 from bench.grading.moves import normalise_san, readable_san
 from bench.verify.check import recheck, unplaced_verdict
 from bench.verify.positions import place
-from bench.verify.schema import CheckedClaims, ClaimResult, InputClaim
+from bench.verify.schema import CheckedClaims, ClaimResult, InputClaim, Subject
 from bench.verify.subject import subject_for_task
 from tests.grading_fakes import FakeJson
 from tests.test_claim_check import ANSWER, CFG, GM, ILLEGAL, MV, checker, claim
@@ -121,6 +121,98 @@ def test_a_first_move_for_the_wrong_side_is_not_a_left_out_reply() -> None:
     # Qh3 is legal for neither side after Nxd5: the line stays an illegal move; a first move is placed from both starts already
     verdict, _ = unplaced_verdict(claim=ILLEGAL, placement="x", subject=MV, answer_text=ANSWER)
     assert verdict == "illegal_move"
+
+
+# 3. a line that starts with a move of the other side (v1_rc43): the development runs' hypothetical lines
+
+
+def _unplaced(task_id: str, line: list[str], text: str, answer: str) -> str:
+    verdict, _ = unplaced_verdict(claim=claim(kind="line_outcome", text=text, line=line, outcome="wins", side=None), placement="x", subject=_subject(task_id), answer_text=answer)
+    return verdict
+
+
+def test_ap_0030_a_line_of_the_side_not_on_move_is_unverifiable_not_illegal() -> None:
+    # White to move; "11...Nh5" is Black's move, numbered for Black
+    text = "If Black plays 11...Nh5 too early, 12.Bxh6 gxh6 13.Qxh6 is already winning."
+    assert _unplaced("ap_0030", ["Nh5", "Bxh6", "gxh6", "Qxh6"], text, text) == "unverifiable"
+
+
+def test_ap_0106_an_unnumbered_plan_line_of_the_other_side_is_unverifiable() -> None:
+    # Black to move; White's plan Rxe3 with Black's reply Nxe3, no move numbers
+    text = "Rxe3? Nxe3 would give up the rook for a knight and pawn."
+    assert _unplaced("ap_0106", ["Rxe3", "Nxe3"], text, text) == "unverifiable"
+
+
+def test_mj_0026_the_other_side_after_the_task_move_counts_too() -> None:
+    # after 10.Nfd2 the f3 square is free, so White's Qxg4 is legal there with the turn passed
+    text = "After the knight leaves f3, Qxg4 Bxg4 drops White's queen."
+    assert _unplaced("mj_0026", ["Qxg4", "Bxg4"], text, text) == "unverifiable"
+
+
+def test_ap_0023_a_first_move_numbered_for_the_side_to_move_stays_illegal() -> None:
+    # Black to move: "17...Qxd4" takes Black's own pawn; White's queen could take on d4, but the answer numbers it for Black,
+    # even though the answer also writes 19.Qxd4 for White elsewhere
+    text = "After 17...Qxd4 18.cxd4 Bxd4 19.Nd2, Black is down a queen for minor pieces."
+    answer = text + " Or 18.Bxe7 Rae8 19.Qxd4 Qxd4 20.cxd4 Rxe7."
+    assert _unplaced("ap_0023", ["Qxd4", "cxd4", "Bxd4", "Nd2"], text, answer) == "illegal_move"
+
+
+def test_a_first_move_legal_for_neither_side_stays_illegal() -> None:
+    # Black to move in ap_0023: neither side has a piece that reaches a3 with a bishop
+    assert _unplaced("ap_0023", ["Ba3"], "Ba3 wins.", "Ba3 wins.") == "illegal_move"
+
+
+def test_a_line_whose_first_move_is_legal_from_another_start_is_not_a_hypothetical_line() -> None:
+    # mj_0026: from the task position (White to move) Nh5 fails at once and Black could play it with the turn passed; but after
+    # 10.Nfd2 it is Black's legal first move and the line fails later, at Qxh5 (the g4 pawn blocks the queen): an illegal move
+    line = ["Nh5", "Qxh5"]
+    assert _unplaced("mj_0026", line, "Nh5 Qxh5 wins a knight.", "Nh5 Qxh5 wins a knight.") == "illegal_move"
+
+
+def _after_move(fen: str, move: str, line: list[str], text: str) -> str:
+    subject = Subject(subject_id="x", family="move_judgement", question="q", prompt="p", fen=fen, pgn=None, move=move, user_color=None)
+    verdict, _ = unplaced_verdict(claim=claim(kind="line_outcome", text=text, line=line, outcome="wins", side=None), placement="x", subject=subject, answer_text=text)
+    return verdict
+
+
+BXF6_FEN = "r1bqkb1r/pppp1ppp/2n2n2/4p1B1/4P3/2N5/PPPP1PPP/R2QKBNR w KQkq - 0 7"
+QE2_FEN = "rnbqk2r/ppp2ppp/5n2/3p4/1b1P4/2N2N2/PPP2PPP/R1BQKB1R w KQkq - 0 6"
+PIN_FEN = "r1bqkbnr/ppp2ppp/2n5/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3"
+
+
+def test_a_reply_with_a_piece_the_task_move_took_stays_illegal() -> None:
+    # 7.Bxf6 takes the f6 knight; on the task board Black's Nh5 would be legal with the turn passed, but the answer numbers it 7...
+    assert _after_move(BXF6_FEN, "Bxf6", ["Nh5", "g4"], "After 7.Bxf6, Black should reply 7...Nh5 8.g4 and the knight is trapped.") == "illegal_move"
+
+
+@pytest.mark.parametrize(("line", "text"), [(["O-O", "Bg5"], "6...O-O 7.Bg5 is natural."), (["Bxc3+", "bxc3"], "Black answers 6...Bxc3+ and wins a pawn."), (["O-O", "Bg5"], "Black castles: O-O Bg5.")])
+def test_a_reply_that_ignores_the_check_of_the_task_move_stays_illegal(line: list[str], text: str) -> None:
+    # 6.Qe2+ gives check: castling or Bxc3+ ignores it, numbered or not
+    assert _after_move(QE2_FEN, "Qe2+", line, text) == "illegal_move"
+
+
+def test_an_unnumbered_reply_with_a_piece_the_task_move_took_stays_illegal() -> None:
+    # without a move number too: after a task move, only the position after it has its turn passed
+    assert _after_move(BXF6_FEN, "Bxf6", ["Nh5", "g4"], "Bxf6 is met by Nh5 g4.") == "illegal_move"
+
+
+def test_a_reply_with_a_piece_the_task_move_pins_stays_illegal() -> None:
+    # 3.Bb5 pins the c6 knight: Nd4 is Black's move by the rules of movement, and illegal; unnumbered, it is still not White's line
+    assert _after_move(PIN_FEN, "Bb5", ["Nd4", "c3"], "After Bb5, Nd4 c3 drops the knight.") == "illegal_move"
+
+
+def test_pseudo_legal_reads_pins_checks_and_castling() -> None:
+    from bench.verify.positions import _pseudo_legal
+    import chess
+
+    pinned = chess.Board(PIN_FEN)
+    pinned.push_san("Bb5")
+    assert _pseudo_legal(board=pinned, san="Nd4") and _pseudo_legal(board=pinned, san="Nxd4+") and not _pseudo_legal(board=pinned, san="Nh5")
+    checked = chess.Board(QE2_FEN)
+    checked.push_san("Qe2+")
+    # python-chess does not generate castling out of check; the in-check guard covers it
+    assert checked.is_check() and _pseudo_legal(board=checked, san="Bxc3+") and not _pseudo_legal(board=checked, san="Qh4")
+    assert _pseudo_legal(board=chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"), san="O-O-O")
 
 
 # 4. a move the claim itself calls illegal

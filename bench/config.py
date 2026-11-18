@@ -11,7 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from bench.errors import UserError
 from bench.extensions import config_overlay, merged
-from bench.models import Family, Verdict
+from bench.models import Audience, Family, Verdict
 from bench.naming import assert_underscore_name
 from bench.paths import CALIBRATION_DIR, CONFIG_DIR, DATA_PUBLIC, ROOT
 
@@ -111,7 +111,7 @@ class ReviewEnv(BaseSettings):
     review_annotators: str = ""  # comma-separated names of the grandmasters; each signs in with a personal access link (make review_links)
     review_adjudicators: str = ""  # comma-separated names who see every grandmaster's record and adjudicate; they get access links too
     review_show_internal: bool = False  # list private-set (internal) tasks to every reviewer, not only to adjudicators
-    review_release_manifest: Path = DATA_PUBLIC / "v0_1_tasks.yaml"  # the release grandmasters review; a relative path is from the repository root
+    review_release_manifest: Path = DATA_PUBLIC / "v0_2_tasks.yaml"  # the release grandmasters review; a relative path is from the repository root
 
     def adjudicator_names(self) -> frozenset[str]:
         return frozenset(name.strip() for name in self.review_adjudicators.split(",") if name.strip())
@@ -354,6 +354,28 @@ class ReferenceLabelling(StrictModel):
     winning_cp: int | None = None
 
 
+class CleanAnswerRules(StrictModel):
+    """The clean-answer deduction (docs/grading_rules.md, "Clean answer"), in score points out of 100. A bare line longer than
+    its audience's limit costs `bare_line_per_ply` for each ply over it, at most `bare_line_cap`; a beginner answer with a bare
+    engine number costs `beginner_engine_number`; the two together cost at most `cap`."""
+
+    bare_line_max_plies: dict[Audience, int]
+    bare_line_per_ply: float = Field(ge=0.0)
+    bare_line_cap: float = Field(ge=0.0)
+    beginner_engine_number: float = Field(ge=0.0)
+    cap: float = Field(ge=0.0)
+
+    @field_validator("bare_line_max_plies")
+    @classmethod
+    def _every_audience(cls, limits: dict[Audience, int]) -> dict[Audience, int]:
+        missing = sorted(set(get_args(Audience)) - set(limits))
+        if missing:
+            raise ValueError(f"clean_answer.bare_line_max_plies must give a limit for every audience; missing {', '.join(missing)}")
+        if any(limit < 1 for limit in limits.values()):
+            raise ValueError("clean_answer.bare_line_max_plies must be at least 1 ply")
+        return limits
+
+
 class EngineContextRules(StrictModel):
     nodes: int
     multipv: int
@@ -445,6 +467,7 @@ class BenchConfig(StrictModel):
     client_tools_concurrency: int
     grade_concurrency: int
     weights: Weights
+    clean_answer: CleanAnswerRules
     precision_min_checked: int = Field(ge=1)
     coverage_saturation: float = Field(gt=0.0, le=1.0)
     verdict_claim_credit: dict[Verdict, dict[Verdict, float]]

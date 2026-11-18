@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict
 
 from bench.config import TurningPointRules, Weights
 from bench.drafting import plies_before
+from bench.grading.clean import CleanDeduction
 from bench.grading.extract import VerdictLabel
 from bench.grading.jury import Decision, ItemVerdict
 from bench.models import Family, ReferenceClaim, Sheet, Task, TurningPoint, Verdict, idea_groups, normalised_text
@@ -40,6 +41,11 @@ class TaskScore(BaseModel):
     uncertain_items: int
     audience_credit: float | None
     coverage_judge_only: float | None = None
+    contradicted_weight: float | None = None
+    # the points the illegal moves cost (`illegal_move_deduction`, out of 100) and the clean-answer checks' findings and cost; None in
+    # a grade made before v1_rc43, and the clean deduction None for a game review or an answer that failed
+    illegal_deduction: float | None = None
+    clean_deduction: CleanDeduction | None = None
 
 
 CreditReason = Literal["jury", "stated_number", "near_best_move", "guard_failed", "contradicted", "uncertain", "absent", "stated_verdict", "near_verdict", "other_verdict"]
@@ -100,6 +106,7 @@ class CoverageResult:
     coverage: float
     judge_only: float
     uncertain_weight: int
+    contradicted_weight: int
     present: list[int]
     contradicted: list[int]
     guard_failed: list[int]
@@ -108,6 +115,7 @@ class CoverageResult:
 
 
 def illegal_move_deduction(*, illegal_moves: int, weights: Weights) -> float:
+    """The share of the 0-1 score the distinct illegal moves cost: `illegal_move_per_move` each, at most `illegal_move_cap`."""
     return min(weights.illegal_move_cap, weights.illegal_move_per_move * illegal_moves)
 
 
@@ -127,21 +135,23 @@ def compute_score(
     audience_credit: float | None,
     weights: Weights,
     moment_label_credit: float | None = None,
+    clean_points: float = 0.0,
 ) -> float:
-    deduction = illegal_move_deduction(illegal_moves=illegal_moves, weights=weights)
+    """The task score out of 100: the positive part (coverage, precision and the family's terms, plus the audience term), capped at
+    1, less the illegal-move deduction and the clean-answer deduction (`clean_points`, out of 100), never below 0. A game review
+    takes no deduction: its illegal-move count comes from the unchecked text scan, not from distinct moves of checked claims."""
     if family == "game_review":
         if turning_point_f1 is None:
             raise ValueError("game_review scores need turning_point_f1")
-        raw = weights.game_review_coverage * coverage + weights.moments * turning_point_f1 + weights.moment_labels * (moment_label_credit or 0.0) - deduction
+        positive = weights.game_review_coverage * coverage + weights.moments * turning_point_f1 + weights.moment_labels * (moment_label_credit or 0.0)
     elif family == "move_judgement":
         if verdict_credit is None:
             raise ValueError("move_judgement scores need verdict_credit")
-        positive = weights.coverage * coverage + weights.precision * precision + weights.verdict * verdict_credit
-        raw = _with_audience(positive=positive, audience_credit=audience_credit, weights=weights) - deduction
+        positive = _with_audience(positive=weights.coverage * coverage + weights.precision * precision + weights.verdict * verdict_credit, audience_credit=audience_credit, weights=weights)
     else:
-        positive = weights.coverage_without_family * coverage + weights.precision_without_family * precision
-        raw = _with_audience(positive=positive, audience_credit=audience_credit, weights=weights) - deduction
-    return round(100.0 * min(1.0, max(0.0, raw)), 4)
+        positive = _with_audience(positive=weights.coverage_without_family * coverage + weights.precision_without_family * precision, audience_credit=audience_credit, weights=weights)
+    deductions = 0.0 if family == "game_review" else illegal_move_deduction(illegal_moves=illegal_moves, weights=weights) + clean_points / 100.0
+    return round(100.0 * max(0.0, min(1.0, positive) - deductions), 4)
 
 
 def guarded(*, claim: ReferenceClaim) -> bool:
@@ -279,7 +289,8 @@ def coverage(
     jury did not find it contradicted; the rest earn on the jury alone. A move_judgement key also holds its verdict claim
     (`verdict_claim`), last, decided by code, an idea of its own, earning part of its weight for a near verdict; the expert point
     that stands for the verdict, found contradicted, earns its share of `verdict_shares` (`stated_verdict_points`). Judge-only
-    coverage leaves the verdict claim out, as the jury never sees it."""
+    coverage leaves the verdict claim out, as the jury never sees it. A contradicted idea earns nothing, like an absent one; its
+    weight is recorded (`contradicted_weight`, measured, not scored)."""
     key = sheet.expert_points
     if len(verdicts) != len(key):
         raise ValueError(f"{len(verdicts)} verdicts for {len(key)} answer-key claims")
@@ -313,6 +324,7 @@ def coverage(
         coverage=saturated(earned=sum(i.earned for i in ideas), total=sum(i.weight for i in ideas), saturation=saturation),
         judge_only=saturated(earned=sum(i.judged for i in judged), total=sum(i.weight for i in judged), saturation=saturation),
         uncertain_weight=sum(i.weight for i in ideas if i.uncertain),
+        contradicted_weight=sum(i.weight for i in ideas if i.contradicted),
         present=indices("jury", "stated_number", "near_best_move"),
         contradicted=indices("contradicted"),
         guard_failed=indices("guard_failed"),

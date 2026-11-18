@@ -15,6 +15,7 @@ import chess
 from bench.bands import BAND_ORDER, band_holds
 from bench.config import BenchConfig, EvalBands
 from bench.drafting import outcome_for
+from bench.grading.claims import OUTCOMES
 from bench.grading.moves import normalise_san, parse_move
 from bench.grading.tool_loop import ToolCallRecord
 from bench.judge_tools import GM_TOOLS, TOOL_NAMES, GmClaim, JudgeToolbox, canonical_arguments, moment_ply, move_tokens
@@ -24,6 +25,8 @@ from bench.verify.positions import Placement, after_task_move, place, replay
 from bench.verify.schema import Basis, Citation, InputClaim, SettledBy, Subject
 
 MATE_SLACK = 2
+MATERIAL_OUTCOMES = ("wins_material", "loses_material")
+MATERIAL_PAWN_CP = 100
 OUTCOME_HOLDS_FOR: dict[str, tuple[str, ...]] = {"wins": ("wins", "wins_material", "mates"), "loses": ("loses", "loses_material", "gets_mated")}
 SETTLED_BY: dict[str, str] = {"eval_band": "evaluate or judge_move", "material": "board", "mate": "evaluate", "best_move": "judge_move", "line_outcome": "play or evaluate"}
 BASIS_BY_TOOL: dict[str, Basis] = {"play": "board", "board": "board", "game_position": "board", "evaluate": "engine", "judge_move": "engine", "gm_label": "gm"}
@@ -113,7 +116,8 @@ def _line_outcome(*, claim: InputClaim, citation: Citation, result: dict[str, ob
     legal from none of its positions (the same moves read leniently, as code places a claim); its outcome is read
     by the drafting rule (bench.drafting.outcome_for) from a cited `evaluate` of the line's end and the material the line changes;
     `wins` also holds for a line that wins material or mates, `loses` for one that loses material or gets mated, and an end
-    no outcome names settles nothing."""
+    no outcome names settles nothing. A claim that wins or loses material is read on the material instead (`material_outcome_holds`),
+    and an outcome the rule does not name settles nothing."""
     if citation.tool == "play":
         anchors = {board.fen() for board in places.anchors}
         cited_from = result.get("fen")
@@ -132,10 +136,76 @@ def _line_outcome(*, claim: InputClaim, citation: Citation, result: dict[str, ob
     else:
         mate_mover = sign * _number(value=mate) if mate is not None else None
     delta = sign * (material_for_board(board=end).balance_cp - material_for_board(board=start).balance_cp)
-    reached = outcome_for(cp_end_mover=sign * _number(value=result["eval_cp_white"]), mate_mover=mate_mover, material_delta_mover=delta, winning_cp=bands.winning_cp, equal_cp=bands.slightly_better_cp)
+    cp_end_mover = sign * _number(value=result["eval_cp_white"])
+    if claim.outcome in MATERIAL_OUTCOMES:
+        settled_end = _settled(board=end, square=_last_square(start=start, sans=claim.line or [], end=end), result=result)
+        settled = None if settled_end is None else sign * (material_for_board(board=settled_end).balance_cp - material_for_board(board=start).balance_cp)
+        return material_outcome_holds(outcome=str(claim.outcome), gained=settled, cp_end_mover=cp_end_mover, mate_mover=mate_mover)
+    if claim.outcome not in OUTCOMES:
+        return None
+    reached = outcome_for(cp_end_mover=cp_end_mover, mate_mover=mate_mover, material_delta_mover=delta, winning_cp=bands.winning_cp, equal_cp=bands.slightly_better_cp)
     if reached is None:
         return None
     return reached in OUTCOME_HOLDS_FOR.get(str(claim.outcome), (str(claim.outcome),))
+
+
+def _last_square(*, start: chess.Board, sans: list[str], end: chess.Board) -> chess.Square | None:
+    """The square the line's last move lands on, when its moves replay from `start` to `end`."""
+    board = start.copy(stack=False)
+    for san in sans:
+        move = parse_move(board=board, san=san)
+        if move is None:
+            return None
+        board.push(move)
+    return board.peek().to_square if board.move_stack and board.board_fen() == end.board_fen() else None
+
+
+def _captured_square(*, board: chess.Board, move: chess.Move) -> chess.Square:
+    """The square of the piece a capture takes: its destination, or, en passant, the square beside it the pawn stood on."""
+    return chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square)) if board.is_en_passant(move) else move.to_square
+
+
+def _settled(*, board: chess.Board, square: chess.Square | None, result: dict[str, object]) -> chess.Board | None:
+    """The line's end with the recaptures on its last square played out, as the engine's best line from the end plays them: a
+    line that stops on a capture its opponent takes back ("39...Qxh4", then 40.gxh4) is read with the material it keeps.
+    Captures elsewhere are left out, so "48.Nxh6 wins a pawn" still wins it when the best line goes on 48...Bxa3. None when the
+    best line takes on that square later, after another move (a check first: "Rxf6", then Qd4+ Kh1 gxf6): the material is not
+    settled by the line's end."""
+    top = result.get("top_moves")
+    if square is None or not isinstance(top, list) or not top:
+        return board
+    probe, settled, chain = board.copy(stack=False), None, True
+    for san in top[0]["pv"]:
+        move = parse_move(board=probe, san=str(san))
+        if move is None:
+            raise ValueError(f"the engine's best line from {board.fen()} plays {san!r}, which is not a legal move there")
+        takes_there = probe.is_capture(move) and _captured_square(board=probe, move=move) == square
+        if chain and not takes_there:
+            chain, settled = False, probe.copy(stack=False)
+        elif not chain and takes_there:
+            return None
+        if takes_there:
+            square = move.to_square
+        probe.push(move)
+    return probe if chain else settled
+
+
+def material_outcome_holds(*, outcome: str, gained: int | None, cp_end_mover: int, mate_mover: int | None) -> bool | None:
+    """Whether a line wins (or loses) material for its side, from the material it gains with the recaptures at its end played out
+    (`gained`, in centipawns, negative for a loss; None when the engine's line takes on that square only later) and the end's
+    evaluation. A mate against the claim (the side that wins material gets mated) settles nothing. A gain (loss) of at least a
+    pawn holds whatever the evaluation, so "Rxf6 wins the pawn" holds even when the line goes wrong later, and getting material
+    back ("regains the pawn") is a gain from where the line starts. The claim is false only when no such material changes hands
+    and the evaluation does not favour the side (its opponent) by a pawn either, and no mate is on the board; a mate for the
+    claim, or an evaluation that favours it with no material yet (the line may stop before the payoff), settles nothing."""
+    toward = 1 if outcome == "wins_material" else -1
+    if gained is None or (mate_mover is not None and toward * mate_mover < 0):
+        return None
+    if toward * gained >= MATERIAL_PAWN_CP:
+        return True
+    if mate_mover is not None or toward * cp_end_mover >= MATERIAL_PAWN_CP:
+        return None
+    return False
 
 
 def _same_move(*, fen: str, san: str, judged: str) -> bool:

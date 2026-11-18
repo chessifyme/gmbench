@@ -17,7 +17,7 @@ class ReleaseEntry(BaseModel):
 
 
 class ReleaseManifest(BaseModel):
-    """A dataset release (data/public/v0_1_tasks.yaml): its tasks by family, each with the curation block it was picked from."""
+    """A dataset release (data/public/v0_2_tasks.yaml): its tasks by family, each with the curation block it was picked from."""
 
     model_config = ConfigDict(extra="forbid")
 

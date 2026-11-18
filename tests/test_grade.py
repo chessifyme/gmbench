@@ -755,6 +755,21 @@ def test_rescore_follows_the_current_weights_without_any_model_call() -> None:
     assert again.score.precision == first.score.precision and again.score.score > first.score.score
 
 
+def test_rescore_records_the_clean_deduction_and_takes_it_off_the_score_without_any_model_call() -> None:
+    first = _grade(ANSWER, judges=_judges("present"))
+    assert first.score.clean_deduction is not None and first.score.clean_deduction.points == 0.0 and first.score.illegal_deduction == 0.0
+    # a v1_rc42 grade has no deductions on its score; rescore adds them from the stored answer text
+    older = first.model_copy(update={"score": first.score.model_copy(update={"clean_deduction": None, "illegal_deduction": None})})
+    assert _rescore(older).score == first.score
+    long_line = " The main line: 8.Qxf7+ Kd6 9.Qf4+ Kc6 10.Qc4+ Kd6 11.Qd5+ Ke7 12.Qe5+ Kf7"
+    padded = first.model_copy(update={"text_plain": first.text_plain + long_line})
+    again = _rescore(padded)
+    assert again.score.clean_deduction is not None
+    assert (again.score.clean_deduction.longest_bare_line, again.score.clean_deduction.bare_line_limit, again.score.clean_deduction.points) == (10, 8, 2.0)
+    assert (again.score.coverage, again.score.precision) == (first.score.coverage, first.score.precision)
+    assert first.score.score > 2.0 and again.score.score == pytest.approx(first.score.score - 2.0)
+
+
 def test_rescore_refuses_a_changed_sheet_and_a_game_review_grade_without_jury_items() -> None:
     first = _grade(ANSWER, judges=_judges("present"))
     edited = _rewritten_item(index=3, text="Black's king is stuck in the centre")
